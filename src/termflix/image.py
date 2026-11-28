@@ -11,8 +11,11 @@ ASCII_CHARS_COLOR = np.array(
     list(r" .'`^\",:;Il!i~+_-?][}{1)(|\/tfjrxnuvczXYUJCLQ0OZmwqpdbkhao#MW&8%B@$")
 )
 
+# Terminal rows needed per column of width, relative to the image aspect ratio.
+# ASCII cells are about twice as tall as wide. A Braille cell packs 2x4 dots, so
+# its dots are roughly square and one row covers half as much as one column.
 ASPECT_RATIO_CORRECTION = 0.45
-BRAILLE_ASPECT_CORRECTION = 0.25
+BRAILLE_ASPECT_CORRECTION = 0.5
 
 BRAILLE_OFFSET = 0x2800
 BRAILLE_BIT_MAP: dict[tuple[int, int], int] = {
@@ -34,6 +37,30 @@ _BRAILLE_BITS = np.array([0x01, 0x08, 0x02, 0x10, 0x04, 0x20, 0x40, 0x80])
 class RenderMode:
     ASCII = "ascii"
     BRAILLE = "braille"
+
+
+def _char_rows(src_width: int, src_height: int, cols: int, mode: str) -> int:
+    """Terminal rows needed to show an image ``cols`` columns wide (at least 1)."""
+    correction = (
+        BRAILLE_ASPECT_CORRECTION
+        if mode == RenderMode.BRAILLE
+        else ASPECT_RATIO_CORRECTION
+    )
+    return max(1, int(cols * (src_height / src_width) * correction))
+
+
+def target_size(
+    src_width: int, src_height: int, cols: int, *, mode: str
+) -> tuple[int, int]:
+    """Pixel size to resize an image to so it renders ``cols`` columns wide.
+
+    Braille packs 2x4 pixels into one character, so its pixel size is
+    ``(cols * 2, rows * 4)``; ASCII uses one pixel per character.
+    """
+    rows = _char_rows(src_width, src_height, cols, mode)
+    if mode == RenderMode.BRAILLE:
+        return cols * 2, rows * 4
+    return cols, rows
 
 
 def load_image(path: str | Path) -> Image.Image:
@@ -85,22 +112,21 @@ def fit_to_terminal(
     term_lines -= 2
 
     orig_w, orig_h = image.size
-    aspect_ratio = orig_h / orig_w
-
-    correction = (
-        BRAILLE_ASPECT_CORRECTION
-        if mode == RenderMode.BRAILLE
-        else ASPECT_RATIO_CORRECTION
-    )
+    available_rows = max(1, term_lines)
 
     width = term_cols
-    height = int(width * aspect_ratio * correction)
+    height = _char_rows(orig_w, orig_h, width, mode)
 
-    if height > term_lines:
-        height = term_lines
-        width = int(height / (aspect_ratio * correction))
+    if height > available_rows:
+        correction = (
+            BRAILLE_ASPECT_CORRECTION
+            if mode == RenderMode.BRAILLE
+            else ASPECT_RATIO_CORRECTION
+        )
+        height = available_rows
+        width = int(height / ((orig_h / orig_w) * correction))
 
-    return max(1, width), max(1, height)
+    return max(1, width), height
 
 
 def resize_image(
@@ -125,16 +151,8 @@ def resize_image(
     if width <= 0:
         raise ValueError(f"Width must be a positive integer, got {width}")
 
-    original_width, original_height = image.size
-    aspect_ratio = original_height / original_width
-
-    if mode == RenderMode.BRAILLE:
-        pixel_width = width * 2
-        pixel_height = int(pixel_width * aspect_ratio * BRAILLE_ASPECT_CORRECTION) * 4
-        return image.resize((pixel_width, pixel_height), Image.LANCZOS)
-
-    height = int(width * aspect_ratio * ASPECT_RATIO_CORRECTION)
-    return image.resize((width, height), Image.LANCZOS)
+    size = target_size(*image.size, width, mode=mode)
+    return image.resize(size, Image.LANCZOS)
 
 
 def resize_frame(
@@ -160,25 +178,11 @@ def resize_frame(
         raise ValueError(f"Width must be a positive integer, got {width}")
 
     h, w = frame_rgb.shape[:2]
-    aspect_ratio = h / w
-
-    if mode == RenderMode.BRAILLE:
-        pixel_width = width * 2
-        pixel_height = int(pixel_width * aspect_ratio * BRAILLE_ASPECT_CORRECTION) * 4
-        pixel_height = max(4, (pixel_height // 4) * 4)
-        result = cv2.resize(
-            frame_rgb, (pixel_width, pixel_height), interpolation=cv2.INTER_LINEAR
-        )
-    else:
-        pixel_height = max(1, int(width * aspect_ratio * ASPECT_RATIO_CORRECTION))
-        result = cv2.resize(
-            frame_rgb, (width, pixel_height), interpolation=cv2.INTER_LINEAR
-        )
+    size = target_size(w, h, width, mode=mode)
+    result = cv2.resize(frame_rgb, size, interpolation=cv2.INTER_LINEAR)
 
     if result is None:
-        raise ValueError(
-            f"cv2.resize returned None for dimensions ({width}, {pixel_height})"
-        )
+        raise ValueError(f"cv2.resize returned None for dimensions {size}")
 
     return result
 
