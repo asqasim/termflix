@@ -16,6 +16,7 @@ from termflix.terminal import (
     CLEAR,
     HIDE_CUR,
     SHOW_CUR,
+    get_key,
     move,
 )
 
@@ -236,21 +237,7 @@ def run_intro() -> None:
 
     def _listen() -> None:
         try:
-            if sys.platform == "win32":
-                import msvcrt
-
-                msvcrt.getch()
-            else:
-                import termios
-                import tty
-
-                fd = sys.stdin.fileno()
-                old = termios.tcgetattr(fd)
-                try:
-                    tty.setraw(fd)
-                    sys.stdin.read(1)
-                finally:
-                    termios.tcsetattr(fd, termios.TCSADRAIN, old)
+            get_key()
         except Exception:
             pass
         skipped.set()
