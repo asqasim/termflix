@@ -208,3 +208,40 @@ def test_real_tty_arrow_and_delete_do_not_leak():
 def test_real_tty_pasted_text_is_not_lost():
     pasted = "/tmp/é".encode()
     assert _keys_from_real_tty(pasted, 6) == ["'/'", "'t'", "'m'", "'p'", "'/'", "'é'"]
+
+
+@posix_only
+def test_real_tty_timeout_returns_none_then_key_still_works():
+    from pty_helpers import run_in_pty
+
+    code = """
+import sys
+from termflix.terminal import get_key
+first = get_key(timeout=0.2)
+second = get_key(timeout=5)
+sys.stdout.write("R:" + repr(first) + "," + repr(second) + "\\r\\nDONE\\r\\n")
+"""
+    out = run_in_pty(code, keys=[(0.6, b"\x1b[B")])
+    assert "R:None,'down'" in out
+
+
+@posix_only
+def test_real_tty_keyboard_session_reads_keys_and_restores_terminal():
+    from pty_helpers import run_in_pty
+
+    code = """
+import sys, termios
+from termflix.terminal import get_key, keyboard_session
+
+def echo():
+    return bool(termios.tcgetattr(0)[3] & termios.ECHO)
+
+before = echo()
+with keyboard_session():
+    during = echo()
+    keys = [get_key(timeout=5), get_key(timeout=5), get_key(timeout=0.2)]
+after = echo()
+sys.stdout.write("S:" + repr((before, during, after, keys)) + "\\r\\nDONE\\r\\n")
+"""
+    out = run_in_pty(code, keys=[(0.4, b"\x1b[A"), (0.0, b"q")])
+    assert "S:(True, False, True, ['up', 'q', None])" in out

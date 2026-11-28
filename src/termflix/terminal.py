@@ -9,7 +9,9 @@ from __future__ import annotations
 import os
 import select
 import sys
-from typing import Callable
+import time
+from contextlib import contextmanager
+from typing import Callable, Iterator, overload
 
 from termflix.compat import get_terminal_size
 
@@ -129,8 +131,48 @@ def _decode_windows_key(getch: Callable[[], bytes]) -> str:
     return key.decode("utf-8", errors="ignore")
 
 
-def get_key() -> str:
-    """Block until a key is pressed and return it as a string.
+_session_active = False
+
+
+@contextmanager
+def keyboard_session() -> Iterator[None]:
+    """Keep the terminal in single-key mode for many ``get_key`` calls.
+
+    Without a session, every ``get_key`` call switches the terminal mode and
+    back, which echoes typed characters in between. Use a session when reading
+    keys in a loop (for example from a player thread). Output is not affected:
+    unlike raw mode, newlines still return to column 0 and Ctrl+C still raises
+    ``KeyboardInterrupt``. On Windows this does nothing.
+    """
+    global _session_active
+    if sys.platform == "win32" or _session_active:
+        yield
+        return
+
+    import termios
+    import tty
+
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    tty.setcbreak(fd, termios.TCSADRAIN)
+    _session_active = True
+    try:
+        yield
+    finally:
+        _session_active = False
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+@overload
+def get_key(timeout: None = None) -> str: ...
+
+
+@overload
+def get_key(timeout: float) -> str | None: ...
+
+
+def get_key(timeout: float | None = None) -> str | None:
+    """Wait for a key press and return it as a string.
 
     Special keys are returned by name: ``up``, ``down``, ``left``, ``right``,
     ``enter``, ``esc`` and ``backspace``. Printable keys are returned as typed
@@ -138,19 +180,45 @@ def get_key() -> str:
     Delete, function keys or Alt combinations, are consumed and returned as an
     empty string so their bytes never leak into later reads.
 
+    Args:
+        timeout: Seconds to wait. ``None`` waits forever. If the time runs out
+            before a key arrives, ``None`` is returned.
+
     Raises:
         EOFError: If standard input is closed (POSIX only).
     """
     if sys.platform == "win32":
         import msvcrt
 
+        if timeout is not None:
+            deadline = time.monotonic() + timeout
+            while not msvcrt.kbhit():
+                if time.monotonic() >= deadline:
+                    return None
+                time.sleep(0.01)
         return _decode_windows_key(msvcrt.getch)
 
     import termios
     import tty
 
     fd = sys.stdin.fileno()
+
+    if _session_active:
+        return _read_posix_key(fd, timeout)
+
     old = termios.tcgetattr(fd)
+    try:
+        # TCSADRAIN (not the default TCSAFLUSH) so that input typed or pasted
+        # ahead of this call is kept instead of being discarded.
+        tty.setraw(fd, termios.TCSADRAIN)
+        return _read_posix_key(fd, timeout)
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+def _read_posix_key(fd: int, timeout: float | None) -> str | None:
+    if timeout is not None and not select.select([fd], [], [], timeout)[0]:
+        return None
 
     def read_byte() -> bytes:
         # Read the descriptor directly: sys.stdin is buffered, which would hide
@@ -160,13 +228,7 @@ def get_key() -> str:
             raise EOFError("standard input closed")
         return data
 
-    def has_pending(timeout: float) -> bool:
-        return bool(select.select([fd], [], [], timeout)[0])
+    def has_pending(wait: float) -> bool:
+        return bool(select.select([fd], [], [], wait)[0])
 
-    try:
-        # TCSADRAIN (not the default TCSAFLUSH) so that input typed or pasted
-        # ahead of this call is kept instead of being discarded.
-        tty.setraw(fd, termios.TCSADRAIN)
-        return _decode_posix_key(read_byte, has_pending)
-    finally:
-        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+    return _decode_posix_key(read_byte, has_pending)
