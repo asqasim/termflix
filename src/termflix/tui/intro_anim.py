@@ -1,31 +1,24 @@
 from __future__ import annotations
 
 import random
-import shutil
 import sys
 import threading
 import time
 
-# ── ANSI ───────────────────────────────────────────────────────────────────────
-
-C_WHITE = "\033[97m"
-C_YELLOW = "\033[93m"
-C_ORANGE = "\033[33m"
-C_GREY = "\033[90m"
-C_DIM = "\033[2m"
-C_RESET = "\033[0m"
-CLEAR = "\033[2J\033[H"
-HIDE_CUR = "\033[?25l"
-SHOW_CUR = "\033[?25h"
-
-
-def _move(row: int, col: int) -> str:
-    return f"\033[{row + 1};{col + 1}H"
-
-
-def _centered_col(text: str, term_cols: int) -> int:
-    return max(0, (term_cols - len(text)) // 2)
-
+from termflix.compat import get_terminal_size
+from termflix.terminal import (
+    C_DIM,
+    C_GREY,
+    C_ORANGE,
+    C_RESET,
+    C_WHITE,
+    C_YELLOW,
+    CLEAR,
+    HIDE_CUR,
+    SHOW_CUR,
+    get_key,
+    move,
+)
 
 # ── Logo ───────────────────────────────────────────────────────────────────────
 
@@ -80,26 +73,26 @@ def _build_tv(
     # ── antenna ───────────────────────────────────────────────────────────────
     antenna_center = border_col + outer_w // 2
     buf.append(
-        _move(border_row - 3, antenna_center - 4) + C_GREY + r"  /\       /\  " + C_RESET
+        move(border_row - 3, antenna_center - 4) + C_GREY + r"  /\       /\  " + C_RESET
     )
     buf.append(
-        _move(border_row - 2, antenna_center - 4) + C_GREY + r" /  \     /  \ " + C_RESET
+        move(border_row - 2, antenna_center - 4) + C_GREY + r" /  \     /  \ " + C_RESET
     )
     buf.append(
-        _move(border_row - 1, antenna_center - 4) + C_GREY + r"/    \___/    \\" + C_RESET
+        move(border_row - 1, antenna_center - 4) + C_GREY + r"/    \___/    \\" + C_RESET
     )
 
     # ── TV border ─────────────────────────────────────────────────────────────
     buf.append(
-        _move(border_row, border_col) + C_GREY + "┌" + "─" * outer_w + "┐" + C_RESET
+        move(border_row, border_col) + C_GREY + "┌" + "─" * outer_w + "┐" + C_RESET
     )
     for r in range(outer_h):
-        buf.append(_move(border_row + 1 + r, border_col) + C_GREY + "│" + C_RESET)
+        buf.append(move(border_row + 1 + r, border_col) + C_GREY + "│" + C_RESET)
         buf.append(
-            _move(border_row + 1 + r, border_col + outer_w + 1) + C_GREY + "│" + C_RESET
+            move(border_row + 1 + r, border_col + outer_w + 1) + C_GREY + "│" + C_RESET
         )
     buf.append(
-        _move(border_row + outer_h + 1, border_col)
+        move(border_row + outer_h + 1, border_col)
         + C_GREY
         + "└"
         + "─" * outer_w
@@ -110,8 +103,8 @@ def _build_tv(
     # ── TV stand ──────────────────────────────────────────────────────────────
     stand_row = border_row + outer_h + 2
     stand_col = border_col + outer_w // 2 - 6
-    buf.append(_move(stand_row, stand_col) + C_GREY + "   ████████████   " + C_RESET)
-    buf.append(_move(stand_row + 1, stand_col) + C_GREY + "      ██   ██      " + C_RESET)
+    buf.append(move(stand_row, stand_col) + C_GREY + "   ████████████   " + C_RESET)
+    buf.append(move(stand_row + 1, stand_col) + C_GREY + "      ██   ██      " + C_RESET)
 
     # ── static screen content ─────────────────────────────────────────────────
     if shutdown_ratio == 0.0:
@@ -122,7 +115,7 @@ def _build_tv(
                 ch = random.choice(STATIC_CHARS)
                 colour = C_WHITE if random.random() > 0.5 else C_GREY
                 row_chars.append(colour + ch + C_RESET)
-            buf.append(_move(inner_row + r, inner_col) + "".join(row_chars))
+            buf.append(move(inner_row + r, inner_col) + "".join(row_chars))
 
     else:
         # shutdown animation — static compresses to a horizontal line
@@ -132,7 +125,7 @@ def _build_tv(
 
         # clear screen area first
         for r in range(h):
-            buf.append(_move(inner_row + r, inner_col) + " " * w)
+            buf.append(move(inner_row + r, inner_col) + " " * w)
 
         # draw compressed static rows around center
         half = visible_rows // 2
@@ -150,7 +143,7 @@ def _build_tv(
                     else:
                         colour = C_DIM
                     row_chars.append(colour + ch + C_RESET)
-                buf.append(_move(actual_row, inner_col) + "".join(row_chars))
+                buf.append(move(actual_row, inner_col) + "".join(row_chars))
 
     return buf
 
@@ -184,10 +177,10 @@ def _tv_off_flash(
     for intensity in [C_WHITE, C_WHITE, C_YELLOW, C_WHITE, C_GREY, C_DIM, ""]:
         buf = []
         for r in range(h):
-            buf.append(_move(inner_row + r, inner_col) + " " * w)
+            buf.append(move(inner_row + r, inner_col) + " " * w)
         if intensity:
             line = "─" * w
-            buf.append(_move(center_r, inner_col) + intensity + line + C_RESET)
+            buf.append(move(center_r, inner_col) + intensity + line + C_RESET)
         sys.stdout.write("".join(buf))
         sys.stdout.flush()
         time.sleep(0.06)
@@ -202,9 +195,9 @@ def _tv_off_flash(
     ]:
         buf = []
         for r in range(h):
-            buf.append(_move(inner_row + r, inner_col) + " " * w)
+            buf.append(move(inner_row + r, inner_col) + " " * w)
         if colour:
-            buf.append(_move(center_r, star_col) + colour + ch + C_RESET)
+            buf.append(move(center_r, star_col) + colour + ch + C_RESET)
         sys.stdout.write("".join(buf))
         sys.stdout.flush()
         time.sleep(delay)
@@ -212,7 +205,7 @@ def _tv_off_flash(
     # phase 4 — all black
     buf = []
     for r in range(h):
-        buf.append(_move(inner_row + r, inner_col) + " " * w)
+        buf.append(move(inner_row + r, inner_col) + " " * w)
     sys.stdout.write("".join(buf))
     sys.stdout.flush()
     time.sleep(0.3)
@@ -220,7 +213,7 @@ def _tv_off_flash(
 
 def run_intro() -> None:
     """Run the termflix TV static intro animation."""
-    term_cols, term_lines = shutil.get_terminal_size(fallback=(80, 24))
+    term_cols, term_lines = get_terminal_size()
 
     # ── layout — logo left, TV right ──────────────────────────────────────────
     total_width = len(LOGO_LINES[2]) + 6 + TV_WIDTH + 4
@@ -244,21 +237,7 @@ def run_intro() -> None:
 
     def _listen() -> None:
         try:
-            if sys.platform == "win32":
-                import msvcrt
-
-                msvcrt.getch()
-            else:
-                import termios
-                import tty
-
-                fd = sys.stdin.fileno()
-                old = termios.tcgetattr(fd)
-                try:
-                    tty.setraw(fd)
-                    sys.stdin.read(1)
-                finally:
-                    termios.tcsetattr(fd, termios.TCSADRAIN, old)
+            get_key()
         except Exception:
             pass
         skipped.set()
@@ -291,11 +270,11 @@ def run_intro() -> None:
             # ── draw logo ─────────────────────────────────────────────────
             for i, line in enumerate(LOGO_LINES):
                 colour = LOGO_COLOURS[i % len(LOGO_COLOURS)]
-                buf.append(_move(logo_row + i, logo_col) + colour + line + C_RESET)
+                buf.append(move(logo_row + i, logo_col) + colour + line + C_RESET)
 
             # ── draw tagline ──────────────────────────────────────────────
             buf.append(
-                _move(logo_row + len(LOGO_LINES) + 1, logo_col)
+                move(logo_row + len(LOGO_LINES) + 1, logo_col)
                 + C_GREY
                 + TAGLINE
                 + C_RESET
@@ -304,7 +283,7 @@ def run_intro() -> None:
             # ── draw hint ─────────────────────────────────────────────────
             if elapsed > 3.0:
                 buf.append(
-                    _move(logo_row + len(LOGO_LINES) + 3, logo_col)
+                    move(logo_row + len(LOGO_LINES) + 3, logo_col)
                     + C_DIM
                     + HINT
                     + C_RESET

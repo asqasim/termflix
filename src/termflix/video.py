@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-# import math
 import sys
 import threading
 import time
@@ -13,6 +12,7 @@ from PIL import Image
 
 from termflix.compat import get_terminal_size
 from termflix.image import RenderMode, frame_to_ascii, resize_frame
+from termflix.terminal import get_key
 
 _SENTINEL = object()
 
@@ -197,10 +197,8 @@ class VideoPlayer:
 
     def _input(self) -> None:
         """Thread: reads keypresses and updates player state."""
-        from termflix.tui.menu import _get_key
-
         while not self._stop_event.is_set():
-            key = _get_key()
+            key = get_key()
 
             if key == " ":
                 if self._pause_event.is_set():
@@ -242,8 +240,6 @@ class VideoPlayer:
                         break
 
             if self._pause_event.is_set():
-                import time
-
                 time.sleep(0.05)
                 continue
 
