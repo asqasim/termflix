@@ -95,17 +95,32 @@ import sys
 from termflix.terminal import get_key
 from termflix.video import VideoPlayer
 
+# Record which frame was on screen at the moment each seek was requested.
+SEEN = []
+_original = VideoPlayer._request_seek
+
+
+def _spy(self, delta):
+    with self._lock:
+        SEEN.append(self._position)
+    _original(self, delta)
+
+
+VideoPlayer._request_seek = _spy
+
 player = VideoPlayer(sys.argv[1])
 player.play()
 sys.stdout.write("\\r\\nENDED\\r\\n"); sys.stdout.flush()
 sys.stdout.write("KEY:" + repr(get_key(timeout=5)) + "\\r\\n")
-sys.stdout.write("POS:" + str(player._position) + "\\r\\nDONE\\r\\n"); sys.stdout.flush()
+sys.stdout.write("POS:" + str(player._position) + "\\r\\n")
+sys.stdout.write("FROM:" + ",".join(map(str, SEEN)) + "\\r\\nDONE\\r\\n")
+sys.stdout.flush()
 """
 
 
 @posix_only
 def test_key_after_video_ends_is_not_stolen_by_the_player():
-    from pty_helpers import run_in_pty
+    from .pty_helpers import run_in_pty
 
     out = run_in_pty(_PLAY, make_video(30), keys=[(b"ENDED", b"x")])
     assert "KEY:'x'" in out
@@ -113,7 +128,7 @@ def test_key_after_video_ends_is_not_stolen_by_the_player():
 
 @posix_only
 def test_quit_key_stops_playback_quickly_and_cleanly():
-    from pty_helpers import run_in_pty
+    from .pty_helpers import run_in_pty
 
     out = run_in_pty(_PLAY, make_video(600), keys=[(1.0, b"q"), (b"ENDED", b"z")])
     assert "Traceback" not in out
@@ -122,7 +137,7 @@ def test_quit_key_stops_playback_quickly_and_cleanly():
 
 @posix_only
 def test_esc_quits_playback():
-    from pty_helpers import run_in_pty
+    from .pty_helpers import run_in_pty
 
     keys = [(1.0, b"\x1b"), (b"ENDED", b"z")]
     out = run_in_pty(_PLAY, make_video(600), keys=keys)
@@ -131,22 +146,25 @@ def test_esc_quits_playback():
 
 @posix_only
 def test_seek_right_jumps_from_the_displayed_frame():
-    from pty_helpers import run_in_pty
+    from .pty_helpers import run_in_pty
 
-    # 30 fps, so one jump is 150 frames. After ~1 s (frame ~30) seek forward,
-    # play ~0.5 s more, then quit: expect to land near 30 + 150 + 15.
+    # 30 fps, so one jump is 150 frames. Seek once, play a little, then quit.
     out = run_in_pty(
         _PLAY,
         make_video(900),
         keys=[(1.0, b"\x1b[C"), (0.5, b"q"), (b"ENDED", b"z")],
     )
+    seek_from = int(out.split("FROM:")[1].split()[0])
     position = int(out.split("POS:")[1].split()[0])
-    assert 170 <= position <= 240, position
+    # We land exactly one jump after the frame that was on screen, plus however
+    # much played afterwards (about half a second, so well under 30 frames).
+    # Measuring from the reader's position instead would add ~48 more frames.
+    assert seek_from + 150 <= position <= seek_from + 150 + 30, (seek_from, position)
 
 
 @posix_only
 def test_pause_seek_and_quit_do_not_crash():
-    from pty_helpers import run_in_pty
+    from .pty_helpers import run_in_pty
 
     out = run_in_pty(
         _PLAY,
@@ -180,7 +198,7 @@ sys.stdout.write("\\r\\nPOS:" + str(first) + "," + str(second) + "\\r\\nDONE\\r\
 
 @posix_only
 def test_player_can_be_played_twice():
-    from pty_helpers import run_in_pty
+    from .pty_helpers import run_in_pty
 
     out = run_in_pty(_PLAY_TWICE, make_video(30))
     assert "Traceback" not in out
@@ -190,7 +208,7 @@ def test_player_can_be_played_twice():
 
 @posix_only
 def test_terminal_state_is_restored_after_playback():
-    from pty_helpers import run_in_pty
+    from .pty_helpers import run_in_pty
 
     code = """
 import sys, termios

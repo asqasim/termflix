@@ -212,7 +212,7 @@ def test_real_tty_pasted_text_is_not_lost():
 
 @posix_only
 def test_real_tty_timeout_returns_none_then_key_still_works():
-    from pty_helpers import run_in_pty
+    from .pty_helpers import run_in_pty
 
     code = """
 import sys
@@ -227,7 +227,7 @@ sys.stdout.write("R:" + repr(first) + "," + repr(second) + "\\r\\nDONE\\r\\n")
 
 @posix_only
 def test_real_tty_keyboard_session_reads_keys_and_restores_terminal():
-    from pty_helpers import run_in_pty
+    from .pty_helpers import run_in_pty
 
     code = """
 import sys, termios
