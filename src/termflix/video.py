@@ -10,6 +10,7 @@ from typing import Any, Callable, Generator
 import cv2
 from PIL import Image
 
+from termflix.clock import PlaybackClock
 from termflix.compat import get_terminal_size
 from termflix.image import RenderMode, frame_to_ascii, resize_frame
 from termflix.terminal import (
@@ -25,6 +26,7 @@ MAX_RENDER_WIDTH = 300  # beyond this zoom level, stop auto-adjusting
 SEEK_SECONDS = 5  # how far the arrow keys jump
 INPUT_POLL_SECONDS = 0.1  # how often the input thread checks for shutdown
 QUEUE_POLL_SECONDS = 0.1  # how often blocked queue operations check for shutdown
+MAX_LAG_SECONDS = 2.0  # further behind than this, resync instead of catching up
 
 
 class VideoMetadata:
@@ -163,10 +165,14 @@ def _current_render_width() -> int:
 class VideoPlayer:
     """Play a video in the terminal.
 
-    Playback is a pipeline of threads: a reader decodes frames, a renderer turns
-    them into text, and the calling thread displays them. A fourth thread reads
-    the keyboard. Every frame carries a *generation* number that changes on each
-    seek, so frames decoded before a seek are discarded instead of being shown.
+    Playback is a pipeline of threads: a reader decodes and shrinks frames, a
+    renderer turns them into text, and the calling thread displays them. A fourth
+    thread reads the keyboard. Every frame carries a *generation* number that
+    changes on each seek, so frames decoded before a seek are discarded.
+
+    Frames are shown on a clock (see ``PlaybackClock``), not by sleeping between
+    them. If rendering cannot keep up, late frames are skipped so the video keeps
+    its real speed, at a lower frame rate.
 
     Keys: ``space`` pause, ``left``/``right`` seek 5 seconds, ``q``/``esc`` quit.
     """
@@ -200,6 +206,7 @@ class VideoPlayer:
         self._pending_seek: int | None = None  # frame index to jump to
         self._position = 0  # index of the frame currently on screen
         self._error: BaseException | None = None
+        self._clock: PlaybackClock | None = None
 
     # ── public API ─────────────────────────────────────────────────────────────
 
@@ -212,6 +219,7 @@ class VideoPlayer:
         """
         self._reset()
         cap, self.metadata = open_video(self.path)
+        self._clock = PlaybackClock(self.metadata.fps)
 
         threads = [
             threading.Thread(target=self._guard, args=(self._reader, cap), daemon=True),
@@ -285,6 +293,15 @@ class VideoPlayer:
 
     # ── threads ────────────────────────────────────────────────────────────────
 
+    def _toggle_pause(self) -> None:
+        assert self._clock is not None
+        if self._pause_event.is_set():
+            self._clock.resume()  # shift the timeline before frames flow again
+            self._pause_event.clear()
+        else:
+            self._clock.pause()
+            self._pause_event.set()
+
     def _input(self) -> None:
         """Thread: read keypresses until playback stops."""
         assert self.metadata is not None
@@ -296,10 +313,7 @@ class VideoPlayer:
             if key is None:
                 continue
             if key == " ":
-                if self._pause_event.is_set():
-                    self._pause_event.clear()
-                else:
-                    self._pause_event.set()
+                self._toggle_pause()
             elif key == "right":
                 self._request_seek(jump)
             elif key == "left":
@@ -308,8 +322,10 @@ class VideoPlayer:
                 self._stop_event.set()
 
     def _reader(self, cap: cv2.VideoCapture) -> None:
-        """Thread: decode frames and queue them as (generation, index, frame).
+        """Thread: decode frames and queue them as (generation, index, width, frame).
 
+        Frames are shrunk to the terminal width before they are queued, so the
+        queue holds a few kilobytes per frame instead of a full decoded frame.
         At the end of the video the reader queues an end marker (frame ``None``)
         and keeps running, so a seek after the end still works.
         """
@@ -341,21 +357,28 @@ class VideoPlayer:
 
             if not success:
                 ended = True
-                self._put(self._raw_queue, (generation, next_frame, None))
+                self._put(self._raw_queue, (generation, next_frame, 0, None))
                 continue
 
-            frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-            if not self._put(self._raw_queue, (generation, next_frame, frame_rgb)):
+            # Shrink first, then convert colours: converting a full-size frame
+            # costs milliseconds, converting the small one costs microseconds.
+            width = _current_render_width()
+            small_bgr = resize_frame(frame_bgr, width, mode=self.mode)
+            small_rgb = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2RGB)
+            if not self._put(self._raw_queue, (generation, next_frame, width, small_rgb)):
                 break
             next_frame += 1
 
     def _renderer(self) -> None:
-        """Thread: turn decoded frames into text frames."""
-        last_width = _current_render_width()
+        """Thread: turn small frames into text frames."""
+        assert self.metadata is not None and self._clock is not None
+        frame_duration = 1.0 / self.metadata.fps
 
         while not self._stop_event.is_set():
             try:
-                generation, index, frame = self._raw_queue.get(timeout=QUEUE_POLL_SECONDS)
+                generation, index, width, frame = self._raw_queue.get(
+                    timeout=QUEUE_POLL_SECONDS
+                )
             except Empty:
                 continue
 
@@ -363,22 +386,24 @@ class VideoPlayer:
                 continue  # decoded before a seek
 
             if frame is None:  # end of video
-                self._put(self._rendered_queue, (generation, index, None))
+                self._put(self._rendered_queue, (generation, index, width, None))
                 continue
 
-            new_width = _current_render_width()
-            if new_width != last_width:
-                last_width = new_width
-                self._drain(self._rendered_queue)  # drop frames of the old size
+            # Falling behind: skip a late frame without rendering it, but only
+            # when a newer one is already waiting, so we never starve the display.
+            lag = self._clock.lag(index)
+            if frame_duration < lag <= MAX_LAG_SECONDS and not self._raw_queue.empty():
+                continue
 
-            resized = resize_frame(frame, last_width, mode=self.mode)
-            rendered = frame_to_ascii(resized, colored=self.colored, mode=self.mode)
-            self._put(self._rendered_queue, (generation, index, rendered))
+            text = frame_to_ascii(frame, colored=self.colored, mode=self.mode)
+            self._put(self._rendered_queue, (generation, index, width, text))
 
     def _display(self) -> None:
-        """Show rendered frames at the video's frame rate (on the calling thread)."""
-        assert self.metadata is not None
+        """Show rendered frames when they are due (on the calling thread)."""
+        assert self.metadata is not None and self._clock is not None
+        clock = self._clock
         frame_duration = 1.0 / self.metadata.fps
+        shown_generation = -1
         paused_shown = False
 
         sys.stdout.write(CLEAR + HIDE_CUR)
@@ -398,10 +423,8 @@ class VideoPlayer:
                     continue
                 paused_shown = False
 
-                start = time.perf_counter()
-
                 try:
-                    generation, index, frame_str = self._rendered_queue.get(
+                    generation, index, width, text = self._rendered_queue.get(
                         timeout=QUEUE_POLL_SECONDS
                     )
                 except Empty:
@@ -409,13 +432,29 @@ class VideoPlayer:
 
                 if generation != self._current_generation():
                     continue  # rendered before a seek
-                if frame_str is None:  # end of video
+                if text is None:  # end of video
                     break
+                if width != _current_render_width():
+                    continue  # drawn for a different terminal size
+
+                if generation != shown_generation or not clock.started:
+                    clock.start(index)  # first frame, or first frame after a seek
+                    shown_generation = generation
+                else:
+                    lag = clock.lag(index)
+                    if lag > MAX_LAG_SECONDS:
+                        clock.start(index)  # hopelessly behind: resync, don't race
+                    elif lag > frame_duration and not self._rendered_queue.empty():
+                        continue  # late, and a newer frame is waiting: skip it
+                    elif lag < 0:
+                        self._stop_event.wait(-lag)  # early: wait until it is due
+                        if self._stop_event.is_set():
+                            break
 
                 with self._lock:
                     self._position = index
 
-                sys.stdout.write("\033[H" + frame_str)
+                sys.stdout.write("\033[H" + text)
                 _, lines = get_terminal_size()
                 sys.stdout.write(
                     f"\033[{lines};0H\033[K\033[90m"
@@ -423,10 +462,6 @@ class VideoPlayer:
                     f"\033[0m"
                 )
                 sys.stdout.flush()
-
-                sleep_time = frame_duration - (time.perf_counter() - start)
-                if sleep_time > 0:
-                    time.sleep(sleep_time)
 
         except KeyboardInterrupt:
             pass

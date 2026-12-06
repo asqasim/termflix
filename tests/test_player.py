@@ -3,12 +3,20 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
+import time
 
 import cv2
 import numpy as np
 import pytest
 
-from termflix.video import VideoMetadata, VideoPlayer
+from termflix.image import RenderMode
+from termflix.video import (
+    VideoMetadata,
+    VideoPlayer,
+    open_video,
+    release_video,
+)
 
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX pty")
 
@@ -86,6 +94,32 @@ def test_put_gives_up_instead_of_blocking_when_stopped():
 def test_play_missing_file_raises():
     with pytest.raises(FileNotFoundError):
         VideoPlayer("definitely-missing.mp4").play()
+
+
+# ── pipeline ───────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("mode", [RenderMode.ASCII, RenderMode.BRAILLE])
+def test_reader_queues_small_frames_not_full_size_ones(mode):
+    # A 4K frame is ~25 MB; the queue must hold terminal-sized frames instead.
+    player = VideoPlayer(make_video(30), mode=mode)
+    cap, player.metadata = open_video(player.path)
+    thread = threading.Thread(target=player._reader, args=(cap,), daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 5
+        while player._raw_queue.empty() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        generation, index, width, frame = player._raw_queue.get_nowait()
+    finally:
+        player._stop_event.set()
+        thread.join(timeout=2)
+        release_video(cap)
+
+    assert (generation, index) == (0, 0)
+    expected_columns = width * 2 if mode == RenderMode.BRAILLE else width
+    assert frame.shape[1] == expected_columns
+    assert frame.nbytes < 100_000
 
 
 # ── real terminal ──────────────────────────────────────────────────────────────
@@ -222,3 +256,35 @@ sys.stdout.write("\\r\\nSAME:" + str(before == after) + "\\r\\nDONE\\r\\n")
     out = run_in_pty(code, make_video(30))
     assert "SAME:True" in out
     assert "\x1b[?25h" in out  # cursor shown again
+
+
+_SLOW_RENDER = """
+import sys, time
+import termflix.video as video
+
+real = video.frame_to_ascii
+
+
+def slow(*args, **kwargs):
+    time.sleep(0.05)  # 20 frames/s at best, for a 30 frames/s video
+    return real(*args, **kwargs)
+
+
+video.frame_to_ascii = slow
+player = video.VideoPlayer(sys.argv[1])
+started = time.perf_counter()
+player.play()
+elapsed = time.perf_counter() - started
+sys.stdout.write("\\r\\nELAPSED:%.2f\\r\\nDONE\\r\\n" % elapsed)
+"""
+
+
+@posix_only
+def test_video_keeps_its_speed_when_rendering_is_too_slow():
+    from .pty_helpers import run_in_pty
+
+    # 90 frames at 30 fps is 3 s of video. Rendering only manages 20 fps, so
+    # without frame skipping this would take about 4.5 s.
+    out = run_in_pty(_SLOW_RENDER, make_video(90))
+    elapsed = float(out.split("ELAPSED:")[1].split()[0])
+    assert 2.5 <= elapsed <= 3.9, elapsed
